@@ -24,7 +24,7 @@ public final class BootReceiver extends BroadcastReceiver {
             return;
         }
         RuleConfig config = RuleStore.load(context);
-        if (config.enabled && config.hasTarget()) {
+        if (config.shouldRunService()) {
             Log.i(TAG, "Auto-starting MonitorService on " + action);
             Intent serviceIntent = new Intent(context, MonitorService.class)
                     .setAction(MonitorService.ACTION_RELOAD);

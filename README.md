@@ -18,7 +18,8 @@
   - 在 Shizuku UserService 特权进程内直接通过 Binder 调用系统 `IActivityManager.forceStopPackage`，省去逐个启动 `/system/bin/am` 子进程的开销；遇到特殊定制 ROM 时自动无缝回退至 `/system/bin/am force-stop`。
 - **单次锁屏防重复强杀**：同一锁屏周期内完成清理后自动标记，不会在整晚息屏期间反复唤醒强杀。
 - **开机与覆盖更新自启**：支持监听系统开机（`BOOT_COMPLETED`）与应用覆盖更新（`MY_PACKAGE_REPLACED`）广播，自动恢复前台监控服务。
-- **配置热重载与执行记录**：监控运行中修改勾选应用、时间窗或延迟参数会实时保存并热重载生效；主界面与常驻通知同步显示最近一次执行时间及成功关闭数量。
+- **配置热重载与执行记录**：修改勾选应用、时间窗或延迟参数立即保存；监控运行时热重载生效，新增目标不重置已有倒计时或触发同次锁屏重复强停。主界面与常驻通知同步显示最近一次执行时间及成功关闭数量。
+- **新安装应用自动加入监控**：默认关闭，可独立开启；仅添加当前用户下非系统、有启用桌面入口的应用（不含 LockGuard 自身），不申请全量应用查询权限。
 
 ---
 
@@ -49,6 +50,15 @@ adb install -r "$env:TEMP\app-release.apk"
    - 在下方应用列表中搜索并勾选需要锁屏自动强关的应用。
    - 点击 **「启动监控」**（监控运行期间随时修改配置会自动同步生效）。
 
+### 可选：自动添加新应用
+
+开启规则卡片中的「新安装应用自动加入监控」后，新安装的合格应用会加入名单，但仍遵守时间窗、锁屏延迟与解锁取消规则，不会立即强停。通信、闹钟、健康类应用被强停可能漏通知，请按需取消勾选。
+
+- 开启时不勾选已有应用，关闭期间安装的应用在重开时也不会补加；关闭不移除已添加名单。
+- 停止强停监控、名单为空或 Shizuku 未授权时仍可自动添加，并保留「正在自动添加应用」前台通知。关闭自动添加且强停监控未启用时，服务才退出。
+- 取消勾选或清空后，同一次安装不会因补扫重新选中；覆盖更新不新增，卸载重装可视为新安装。
+- 本应用被系统强行停止、进程不在或设备关机期间不能保证实时接收；服务恢复、开机和回前台时补扫。补扫依赖系统安装时间，手动调时、ROM 恢复或安装时间回滚可能影响判断，不能保证恢复每一次历史安装事件。
+
 > 💡 **省电策略建议**：为防止系统杀后台导致前台监控服务被回收，建议在系统「应用信息 -> 电池」中将 **LockGuard** 与 **Shizuku** 均设为「无限制 / 允许后台运行」。
 
 ---
@@ -61,8 +71,8 @@ adb install -r "$env:TEMP\app-release.apk"
 
 ### 本地 Gradle 构建
 ```bash
-# 构建 Debug APK
-./gradlew :app:assembleDebug
+# 运行单元测试并构建 Debug APK
+./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
 # 构建 Release APK
 ./gradlew :app:assembleRelease
@@ -85,7 +95,7 @@ docker run --rm -v "$PWD":/workspace lockguard-builder
 ### GitHub Actions 自动构建与发布
 仓库已配置 [`.github/workflows/build.yml`](.github/workflows/build.yml)：
 - 已通过 GitHub Repository Secrets（`KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`）固定正式签名密钥，每次构建的 `app-release.apk` 签名完全一致，支持直接覆盖升级。
-- 每次推送到分支或提交 PR 时，自动编译 `app-debug.apk` 与 `app-release.apk` 并上传至 Actions Artifacts。
+- 每次推送到分支或提交 PR 时，先运行 Robolectric + JUnit 单元测试，再编译 `app-debug.apk` 与 `app-release.apk` 并上传至 Actions Artifacts。
 - 推送 `v*` 标签（如 `git tag v1.3 && git push origin v1.3`）时，自动创建 GitHub Release 并附带构建好的 APK 安装包及 SHA-256 校验值。
 
 ---

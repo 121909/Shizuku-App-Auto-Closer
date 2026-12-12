@@ -11,11 +11,13 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
@@ -28,11 +30,14 @@ import com.example.lockguard.shizuku.ShizukuRemoteStopper;
 
 import java.time.LocalTime;
 import java.util.Locale;
+import java.util.HashSet;
+import java.util.Set;
 
 public final class MonitorService extends Service {
     public static final String ACTION_START = "com.example.lockguard.action.START";
     public static final String ACTION_STOP = "com.example.lockguard.action.STOP";
     public static final String ACTION_RELOAD = "com.example.lockguard.action.RELOAD";
+    public static final String ACTION_RECONCILE = "com.example.lockguard.action.RECONCILE";
     public static final String ACTION_EXECUTE_STOP = "com.example.lockguard.action.EXECUTE_STOP";
     public static final String ACTION_WINDOW_START = "com.example.lockguard.action.WINDOW_START";
 
@@ -43,17 +48,45 @@ public final class MonitorService extends Service {
     private static final int REQ_ALARM_WINDOW = 2002;
     private static final long WAKELOCK_TIMEOUT_MS = 15_000L;
 
-    /** 服务存活标志，供同进程内的 Activity 读取（volatile：主线程读、服务生命周期线程写）。 */
-    private static volatile boolean active;
+    private static volatile boolean serviceActive;
+    private static volatile boolean monitoringActive;
+    private static final Set<Runnable> stateListeners = new HashSet<>();
 
-    public static boolean isActive() {
-        return active;
+    public static void addStateListener(Runnable listener) {
+        stateListeners.add(listener);
+    }
+
+    public static void removeStateListener(Runnable listener) {
+        stateListeners.remove(listener);
+    }
+
+    private static void notifyStateChanged() {
+        for (Runnable listener : stateListeners) listener.run();
+    }
+
+    public static boolean isServiceActive() {
+        return serviceActive;
+    }
+
+    public static boolean isMonitoringActive() {
+        return monitoringActive;
     }
 
     private final Object lock = new Object();
     private HandlerThread handlerThread;
     private Handler handler;
     private volatile RuleConfig config;
+    private RuleConfig appliedWorkerConfig;
+    private PackageInstallTracker installTracker;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean destroyed;
+    private final Runnable refreshConfig = () -> applyRunState(false);
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (prefs, key) -> {
+        if (RuleStore.isConfigKey(key) && !destroyed) {
+            mainHandler.removeCallbacks(refreshConfig);
+            mainHandler.post(refreshConfig);
+        }
+    };
     private Runnable pendingStop;
     private Runnable pendingWindowStart;
     private boolean receiverRegistered;
@@ -81,67 +114,102 @@ public final class MonitorService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        active = true;
+        serviceActive = true;
         handlerThread = new HandlerThread("LockGuardMonitor");
         handlerThread.start();
         handler = new Handler(handlerThread.getLooper());
-        registerScreenReceiver();
-        startAsForeground(getString(R.string.monitor_preparing));
+        installTracker = new PackageInstallTracker(this, handler);
+        RuleStore.addListener(this, prefsListener);
+        config = RuleStore.load(this);
+        startAsForeground(null);
+        applyRunState(false);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : ACTION_RELOAD;
-        if (ACTION_STOP.equals(action)) {
-            stopMonitoring();
-            return START_NOT_STICKY;
-        }
-
-        reloadConfig();
-        if (config == null || !config.enabled) {
-            stopMonitoring();
-            return START_NOT_STICKY;
-        }
-
-        ShizukuRemoteStopper.ensureBound(this);
-
-        if (ACTION_EXECUTE_STOP.equals(action)) {
+        if (ACTION_STOP.equals(action)) RuleStore.setMonitoringEnabled(this, false);
+        applyRunState(ACTION_START.equals(action));
+        if (!config.shouldRunService()) return START_NOT_STICKY;
+        if (ACTION_RECONCILE.equals(action)) installTracker.requestReconcile();
+        if (ACTION_EXECUTE_STOP.equals(action) && monitoringActive) {
             handler.post(this::executePendingStopNow);
-            return START_STICKY;
+        } else if (ACTION_WINDOW_START.equals(action) && monitoringActive) {
+            evaluateCurrentLockState();
         }
+        return START_STICKY;
+    }
 
-        if (ACTION_START.equals(action) || ACTION_RELOAD.equals(action)) {
-            // 配置重新加载或重新启动时，允许当前锁屏周期重新评估
+    /** Receiver lifetimes belong to the main thread; scheduling stays on the worker. */
+    private void applyRunState(boolean explicitStart) {
+        if (destroyed) return;
+        config = RuleStore.load(this);
+        if (config.autoAddNewApps) installTracker.start(); else installTracker.stop();
+        boolean wasMonitoring = monitoringActive;
+        monitoringActive = config.enabled && config.hasTarget();
+        if (monitoringActive) {
+            registerScreenReceiver();
+            ShizukuRemoteStopper.ensureBound(this);
+        } else {
+            unregisterScreenReceiver();
+            if (wasMonitoring) ShizukuRemoteStopper.release(true);
+        }
+        if (wasMonitoring != monitoringActive) notifyStateChanged();
+        handler.post(() -> applyMonitoringConfig(explicitStart));
+        if (!config.shouldRunService()) {
+            stopForeground(true);
+            stopSelf();
+        } else {
+            updateNotification();
+        }
+    }
+
+    private void applyMonitoringConfig(boolean explicitStart) {
+        if (destroyed) return;
+        RuleConfig next = config;
+        RuleConfig previous = appliedWorkerConfig;
+        appliedWorkerConfig = next;
+        if (!next.enabled || !next.hasTarget()) {
+            cancelPendingStop();
+            cancelWindowStartCheck();
+            return;
+        }
+        boolean reschedule = explicitStart || previous == null || !previous.enabled || !previous.hasTarget()
+                || previous.startMinuteOfDay != next.startMinuteOfDay
+                || previous.endMinuteOfDay != next.endMinuteOfDay
+                || previous.delayMinutes != next.delayMinutes
+                || previous.cancelOnUnlock != next.cancelOnUnlock;
+        if (reschedule) {
             stoppedInCurrentLockSession = false;
             cancelPendingStop();
             cancelWindowStartCheck();
+            evaluateCurrentLockState();
         }
-
-        evaluateCurrentLockState();
         updateNotification();
-        return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        active = false;
+        destroyed = true;
+        serviceActive = false;
+        boolean wasMonitoring = monitoringActive;
+        monitoringActive = false;
+        RuleStore.removeListener(this, prefsListener);
+        mainHandler.removeCallbacks(refreshConfig);
+        installTracker.stop();
+        unregisterScreenReceiver();
+        handler.removeCallbacksAndMessages(null);
         cancelPendingStop();
         cancelWindowStartCheck();
-        unregisterScreenReceiver();
-        ShizukuRemoteStopper.release(true);
-        if (handlerThread != null) {
-            handlerThread.quitSafely();
-        }
+        if (wasMonitoring) ShizukuRemoteStopper.release(true);
+        handlerThread.quitSafely();
+        notifyStateChanged();
         super.onDestroy();
     }
 
     @Override
     public IBinder onBind(Intent intent) {
         return null;
-    }
-
-    private void reloadConfig() {
-        config = RuleStore.load(this);
     }
 
     private void registerScreenReceiver() {
@@ -164,10 +232,7 @@ public final class MonitorService extends Service {
         if (!receiverRegistered) {
             return;
         }
-        try {
-            unregisterReceiver(receiver);
-        } catch (Throwable ignore) {
-        }
+        unregisterReceiver(receiver);
         receiverRegistered = false;
     }
 
@@ -197,8 +262,8 @@ public final class MonitorService extends Service {
         screenLocked = false;
         stoppedInCurrentLockSession = false;
         cancelWindowStartCheck();
-        reloadConfig();
-        if (config != null && config.enabled && config.cancelOnUnlock) {
+        RuleConfig snapshot = RuleStore.load(this);
+        if (snapshot.enabled && snapshot.cancelOnUnlock) {
             cancelPendingStop();
         }
         updateNotification();
@@ -223,8 +288,7 @@ public final class MonitorService extends Service {
     }
 
     private void evaluateLockedStateAndSchedule() {
-        reloadConfig();
-        if (config == null || !config.enabled || !config.hasTarget() || !config.isWindowValid()) {
+        if (destroyed || config == null || !config.enabled || !config.hasTarget() || !config.isWindowValid()) {
             updateNotification();
             return;
         }
@@ -245,7 +309,7 @@ public final class MonitorService extends Service {
 
     private void schedulePendingStop() {
         RuleConfig cfg = config;
-        if (cfg == null || !cfg.hasTarget() || stoppedInCurrentLockSession) {
+        if (destroyed || cfg == null || !cfg.enabled || !cfg.hasTarget() || stoppedInCurrentLockSession) {
             return;
         }
         long delayMs = Math.max(1, cfg.delayMinutes) * 60L * 1000L;
@@ -268,20 +332,20 @@ public final class MonitorService extends Service {
             }
             cancelStopAlarm();
         }
-        reloadConfig();
-        if (config == null || !config.enabled || !config.hasTarget()) {
+        RuleConfig snapshot = RuleStore.load(this);
+        if (destroyed || stoppedInCurrentLockSession || !snapshot.enabled || !snapshot.hasTarget()) {
             updateNotification();
             return;
         }
-        if (config.cancelOnUnlock && !screenLocked) {
+        if (snapshot.cancelOnUnlock && !screenLocked) {
             updateNotification();
             return;
         }
         // 执行时复查时间窗：与调度时的校验保持一致，窗口外不执行
         LocalTime now = LocalTime.now();
-        if (!config.isWithinWindow(now)) {
+        if (!snapshot.isWithinWindow(now)) {
             if (screenLocked) {
-                scheduleWindowStartCheck(now, config.startMinuteOfDay);
+                scheduleWindowStartCheck(now, snapshot.startMinuteOfDay);
             }
             updateNotification();
             return;
@@ -294,8 +358,8 @@ public final class MonitorService extends Service {
         PowerManager.WakeLock wakeLock = acquireTempWakeLock();
         try {
             int successCount = 0;
-            int totalCount = config.packageNames.size();
-            for (String packageName : config.packageNames) {
+            int totalCount = snapshot.packageNames.size();
+            for (String packageName : snapshot.packageNames) {
                 boolean ok = ShizukuRemoteStopper.forceStop(this, packageName);
                 if (ok) {
                     successCount++;
@@ -406,13 +470,6 @@ public final class MonitorService extends Service {
         }
     }
 
-    private void stopMonitoring() {
-        cancelPendingStop();
-        cancelWindowStartCheck();
-        stopForeground(true);
-        stopSelf();
-    }
-
     private void startAsForeground(String status) {
         createChannel();
         Notification notification = buildNotification(status);
@@ -424,6 +481,7 @@ public final class MonitorService extends Service {
     }
 
     private void updateNotification() {
+        if (destroyed || config == null || !config.shouldRunService()) return;
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             String status = buildStatusText();
@@ -439,7 +497,10 @@ public final class MonitorService extends Service {
     }
 
     private Notification buildNotification(String status) {
-        String title = getString(R.string.monitor_notification_title);
+        RuleConfig snapshot = config;
+        boolean autoOnly = snapshot != null && snapshot.autoAddNewApps
+                && !(snapshot.enabled && snapshot.hasTarget());
+        String title = getString(autoOnly ? R.string.auto_add_notification_title : R.string.monitor_notification_title);
         String text = status == null ? buildStatusText() : status;
         Intent openApp = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent contentIntent = PendingIntent.getActivity(
@@ -458,8 +519,8 @@ public final class MonitorService extends Service {
 
     private String buildStatusText() {
         RuleConfig cfg = RuleStore.load(this);
-        if (!cfg.enabled) {
-            return getString(R.string.monitor_status_closed);
+        if (!cfg.enabled || !cfg.hasTarget()) {
+            return getString(cfg.autoAddNewApps ? R.string.auto_add_notification_status : R.string.monitor_status_closed);
         }
         String text = String.format(Locale.getDefault(), getString(R.string.monitor_status_format),
                 cfg.formatTargets(),

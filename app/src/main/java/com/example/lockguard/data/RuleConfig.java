@@ -7,6 +7,7 @@ import java.util.List;
 
 public final class RuleConfig {
     public final boolean enabled;
+    public final boolean autoAddNewApps;
     public final List<String> packageNames;
     public final List<String> appLabels;
     public final int startMinuteOfDay;
@@ -15,6 +16,7 @@ public final class RuleConfig {
     public final boolean cancelOnUnlock;
 
     public RuleConfig(boolean enabled,
+                      boolean autoAddNewApps,
                       List<String> packageNames,
                       List<String> appLabels,
                       int startMinuteOfDay,
@@ -22,6 +24,7 @@ public final class RuleConfig {
                       int delayMinutes,
                       boolean cancelOnUnlock) {
         this.enabled = enabled;
+        this.autoAddNewApps = autoAddNewApps;
         this.packageNames = immutableNonEmptyCopy(packageNames);
         this.appLabels = immutableLabelCopy(appLabels, this.packageNames.size());
         this.startMinuteOfDay = startMinuteOfDay;
@@ -32,6 +35,10 @@ public final class RuleConfig {
 
     public boolean hasTarget() {
         return !packageNames.isEmpty();
+    }
+
+    public boolean shouldRunService() {
+        return autoAddNewApps || (enabled && hasTarget());
     }
 
     public String formatTargets() {

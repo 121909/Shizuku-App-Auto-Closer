@@ -40,7 +40,7 @@
             android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="锁屏后按条件自动关闭选定应用" />
+                android:value="锁屏后按条件关闭选定应用，并按用户开关监听新应用安装以维护名单" />
         </service>
 
         <receiver

@@ -319,6 +319,23 @@
                             android:textSize="13sp" />
                     </LinearLayout>
 
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/autoAddNewAppsSwitch"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:checked="false"
+                        android:text="@string/label_auto_add_new_apps"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/summary_auto_add_new_apps"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+
                     <!-- 紧凑已选应用摘要（单行） -->
                     <TextView
                         android:id="@+id/selectedAppView"

@@ -2,11 +2,15 @@ package com.example.lockguard;
 
 import android.Manifest;
 import android.app.TimePickerDialog;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
@@ -32,12 +36,17 @@ import com.google.android.material.chip.Chip;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import rikka.shizuku.Shizuku;
 import rikka.shizuku.ShizukuProvider;
@@ -55,6 +64,7 @@ public final class MainActivity extends AppCompatActivity {
     private MaterialButton endTimeButton;
     private EditText delayEdit;
     private MaterialSwitch cancelOnUnlockSwitch;
+    private MaterialSwitch autoAddNewAppsSwitch;
     private View permissionActionRow;
     private MaterialButton requestShizukuButton;
     private MaterialButton requestNotificationButton;
@@ -78,6 +88,38 @@ public final class MainActivity extends AppCompatActivity {
     private boolean cancelOnUnlock = true;
     private boolean pendingStartAfterPermission;
     private boolean loadingConfig;
+    private boolean observing;
+    private boolean targetsDirty;
+    private boolean rulesDirty;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService appLoader = Executors.newSingleThreadExecutor();
+    private final ArrayList<TargetApp> loadedApps = new ArrayList<>();
+    private final Set<String> pendingTargetLoads = new HashSet<>();
+    private int appsGeneration;
+    private boolean fullLoadInFlight;
+    private final Runnable refreshServiceState = this::refreshMonitoringStatus;
+    private final Runnable serviceStateListener = () -> {
+        uiHandler.removeCallbacks(refreshServiceState);
+        uiHandler.post(refreshServiceState);
+    };
+    private final Runnable refreshConfig = () -> {
+        if (!observing) return;
+        RuleConfig config = RuleStore.load(this);
+        if (rulesDirty) applyRuleControls(config);
+        if (targetsDirty) applyTargets(config);
+        rulesDirty = false;
+        targetsDirty = false;
+        refreshMonitoringStatus();
+    };
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefsListener = (prefs, key) -> {
+        if (!observing) return;
+        targetsDirty |= RuleStore.isTargetsKey(key);
+        rulesDirty |= RuleStore.isRuleKey(key);
+        if (targetsDirty || rulesDirty || RuleStore.isExecutionKey(key)) {
+            uiHandler.removeCallbacks(refreshConfig);
+            uiHandler.post(refreshConfig);
+        }
+    };
 
     private final Shizuku.OnBinderReceivedListener binderReceivedListener = this::updatePermissionUi;
     private final Shizuku.OnBinderDeadListener binderDeadListener = this::updatePermissionUi;
@@ -99,7 +141,6 @@ public final class MainActivity extends AppCompatActivity {
         bindViews();
         setupRecycler();
         loadSavedConfig();
-        loadApps();
         setupListeners();
         updatePermissionUi();
         maybeRequestNotificationPermission();
@@ -110,7 +151,32 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        observing = true;
+        RuleStore.addListener(this, prefsListener);
+        MonitorService.addStateListener(serviceStateListener);
+        fullLoadInFlight = true;
+        loadSavedConfig();
+        loadApps();
+    }
+
+    @Override
+    protected void onStop() {
+        observing = false;
+        RuleStore.removeListener(this, prefsListener);
+        MonitorService.removeStateListener(serviceStateListener);
+        uiHandler.removeCallbacksAndMessages(null);
+        appsGeneration++;
+        pendingTargetLoads.clear();
+        fullLoadInFlight = false;
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null);
+        appLoader.shutdownNow();
         super.onDestroy();
         Shizuku.removeBinderReceivedListener(binderReceivedListener);
         Shizuku.removeBinderDeadListener(binderDeadListener);
@@ -128,6 +194,7 @@ public final class MainActivity extends AppCompatActivity {
         endTimeButton = findViewById(R.id.endTimeButton);
         delayEdit = findViewById(R.id.delayEdit);
         cancelOnUnlockSwitch = findViewById(R.id.cancelOnUnlockSwitch);
+        autoAddNewAppsSwitch = findViewById(R.id.autoAddNewAppsSwitch);
         permissionActionRow = findViewById(R.id.permissionActionRow);
         requestShizukuButton = findViewById(R.id.requestShizukuButton);
         requestNotificationButton = findViewById(R.id.requestNotificationButton);
@@ -167,17 +234,25 @@ public final class MainActivity extends AppCompatActivity {
         delayEdit.addTextChangedListener(new SimpleWatcher() {
             @Override
             public void afterTextChanged(Editable s) {
+                if (loadingConfig) return;
                 int parsed = parseIntSafe(s.toString(), -1);
                 if (parsed >= 1) {
                     delayMinutes = parsed;
-                    syncRunningConfigIfActive();
+                    RuleStore.setDelayMinutes(MainActivity.this, parsed);
                 }
             }
         });
 
         cancelOnUnlockSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (loadingConfig) return;
             cancelOnUnlock = isChecked;
-            syncRunningConfigIfActive();
+            RuleStore.setCancelOnUnlock(this, isChecked);
+        });
+        autoAddNewAppsSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (loadingConfig) return;
+            RuleConfig config = RuleStore.setAutoAddNewApps(this, isChecked);
+            ensureServiceForConfig(config, MonitorService.ACTION_RECONCILE);
+            refreshMonitoringStatus();
         });
 
         searchEdit.addTextChangedListener(new SimpleWatcher() {
@@ -197,11 +272,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private boolean isMonitoringUiActive() {
-        if (MonitorService.isActive()) {
-            return true;
-        }
-        RuleConfig cfg = RuleStore.load(this);
-        return cfg.enabled && cfg.hasTarget();
+        return MonitorService.isMonitoringActive();
     }
 
     private void updateAppFilter() {
@@ -210,90 +281,131 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void loadSavedConfig() {
-        loadingConfig = true;
         RuleConfig config = RuleStore.load(this);
+        applyRuleControls(config);
+        loadingConfig = true;
+        delayEdit.setText(String.valueOf(config.delayMinutes));
+        loadingConfig = false;
+        applyTargets(config);
+        targetsDirty = false;
+        rulesDirty = false;
+    }
+
+    private void applyRuleControls(RuleConfig config) {
+        loadingConfig = true;
+        startMinute = config.startMinuteOfDay;
+        endMinute = config.endMinuteOfDay;
+        startTimeButton.setText(getString(R.string.label_start_time_btn, formatMinute(startMinute)));
+        endTimeButton.setText(getString(R.string.label_end_time_btn, formatMinute(endMinute)));
+        if (delayMinutes != config.delayMinutes) {
+            delayEdit.setText(String.valueOf(config.delayMinutes));
+        }
+        delayMinutes = config.delayMinutes;
+        cancelOnUnlock = config.cancelOnUnlock;
+        cancelOnUnlockSwitch.setChecked(cancelOnUnlock);
+        autoAddNewAppsSwitch.setChecked(config.autoAddNewApps);
+        loadingConfig = false;
+    }
+
+    private void applyTargets(RuleConfig config) {
         selectedPackages.clear();
         selectedPackages.addAll(config.packageNames);
         selectedLabels.clear();
         for (int i = 0; i < config.packageNames.size(); i++) {
-            String packageName = config.packageNames.get(i);
-            String label = i < config.appLabels.size() ? config.appLabels.get(i) : "";
-            selectedLabels.put(packageName, label);
+            selectedLabels.put(config.packageNames.get(i), config.appLabels.get(i));
         }
-        startMinute = config.startMinuteOfDay;
-        endMinute = config.endMinuteOfDay;
-        delayMinutes = config.delayMinutes;
-        cancelOnUnlock = config.cancelOnUnlock;
-
-        startTimeButton.setText(getString(R.string.label_start_time_btn, formatMinute(startMinute)));
-        endTimeButton.setText(getString(R.string.label_end_time_btn, formatMinute(endMinute)));
-        delayEdit.setText(String.valueOf(delayMinutes));
-        cancelOnUnlockSwitch.setChecked(cancelOnUnlock);
-        updateSelectedSummaryUi();
-        loadingConfig = false;
-    }
-
-    private void loadApps() {
-        new Thread(() -> {
-            List<TargetApp> apps = AppRepository.loadLaunchableApps(this);
-            runOnUiThread(() -> {
-                for (TargetApp app : apps) {
-                    if (selectedPackages.contains(app.packageName)) {
-                        selectedLabels.put(app.packageName, app.label);
-                    }
-                }
-                updateSelectedSummaryUi();
-                adapter.submit(apps, selectedPackages);
-            });
-        }).start();
-    }
-
-    private void onAppSelected(TargetApp app, boolean selected) {
-        if (selected) {
-            selectedPackages.add(app.packageName);
-            selectedLabels.put(app.packageName, app.label);
-        } else {
-            selectedPackages.remove(app.packageName);
-            selectedLabels.remove(app.packageName);
-        }
-        updateSelectedSummaryUi();
-        adapter.setSelectedPackages(selectedPackages, false);
-        if (selectedPackages.isEmpty()) {
-            if (MonitorService.isActive()) {
-                stopMonitoring();
-            } else {
-                refreshMonitoringStatus();
-            }
-        } else {
-            syncRunningConfigIfActive();
-        }
-    }
-
-    private void selectAllVisibleApps() {
-        List<TargetApp> visible = adapter.getVisibleApps();
-        if (visible.isEmpty()) {
-            return;
-        }
-        int added = 0;
-        for (TargetApp app : visible) {
-            if (selectedPackages.add(app.packageName)) {
-                selectedLabels.put(app.packageName, app.label);
-                added++;
-            }
+        for (TargetApp app : loadedApps) {
+            if (selectedPackages.contains(app.packageName)) selectedLabels.put(app.packageName, app.label);
         }
         updateSelectedSummaryUi();
         adapter.setSelectedPackages(selectedPackages, false);
         adapter.notifyDataSetChanged();
-        if (added > 0) {
-            syncRunningConfigIfActive();
+        loadMissingTargets();
+    }
+
+    private void loadApps() {
+        fullLoadInFlight = true;
+        int generation = ++appsGeneration;
+        Context context = getApplicationContext();
+        WeakReference<MainActivity> activity = new WeakReference<>(this);
+        Handler main = uiHandler;
+        appLoader.execute(() -> {
+            List<TargetApp> apps = AppRepository.loadLaunchableApps(context);
+            deliverApps(activity, main, generation, apps, true, null);
+        });
+    }
+
+    private void loadMissingTargets() {
+        if (!observing || fullLoadInFlight) return;
+        Set<String> known = new HashSet<>();
+        for (TargetApp app : loadedApps) known.add(app.packageName);
+        ArrayList<String> missing = new ArrayList<>();
+        for (String pkg : selectedPackages) {
+            if (!known.contains(pkg) && pendingTargetLoads.add(pkg)) missing.add(pkg);
         }
+        if (missing.isEmpty()) return;
+        int generation = appsGeneration;
+        Context context = getApplicationContext();
+        WeakReference<MainActivity> activity = new WeakReference<>(this);
+        Handler main = uiHandler;
+        appLoader.execute(() -> {
+            ArrayList<TargetApp> apps = new ArrayList<>();
+            for (String pkg : missing) {
+                TargetApp app = AppRepository.loadTargetApp(context, pkg);
+                if (app != null) apps.add(app);
+            }
+            deliverApps(activity, main, generation, apps, false, missing);
+        });
+    }
+
+    private static void deliverApps(WeakReference<MainActivity> activity, Handler main, int generation,
+            List<TargetApp> apps, boolean full, List<String> requested) {
+        main.post(() -> {
+            MainActivity owner = activity.get();
+            if (owner == null || !owner.observing || owner.isDestroyed() || generation != owner.appsGeneration) return;
+            if (full) {
+                owner.loadedApps.clear();
+                owner.fullLoadInFlight = false;
+            } else {
+                owner.pendingTargetLoads.removeAll(requested);
+            }
+            Set<String> known = new HashSet<>();
+            for (TargetApp app : owner.loadedApps) known.add(app.packageName);
+            for (TargetApp app : apps) if (known.add(app.packageName)) owner.loadedApps.add(app);
+            // Always read selection after the query, never capture the old UI selection.
+            RuleConfig latest = RuleStore.load(owner);
+            owner.selectedPackages.clear();
+            owner.selectedPackages.addAll(latest.packageNames);
+            owner.selectedLabels.clear();
+            for (int i = 0; i < latest.packageNames.size(); i++) {
+                owner.selectedLabels.put(latest.packageNames.get(i), latest.appLabels.get(i));
+            }
+            for (TargetApp app : owner.loadedApps) {
+                if (owner.selectedPackages.contains(app.packageName)) owner.selectedLabels.put(app.packageName, app.label);
+            }
+            owner.adapter.submit(owner.loadedApps, owner.selectedPackages);
+            owner.updateSelectedSummaryUi();
+            if (full) owner.loadMissingTargets();
+        });
+    }
+
+    private void onAppSelected(TargetApp app, boolean selected) {
+        if (loadingConfig) return;
+        RuleConfig config = RuleStore.setTargetSelected(this, app.packageName, app.label, selected);
+        applyTargets(config);
+        refreshMonitoringStatus();
+    }
+
+    private void selectAllVisibleApps() {
+        if (loadingConfig) return;
+        List<TargetApp> visible = adapter.getVisibleApps();
+        if (visible.isEmpty()) return;
+        applyTargets(RuleStore.addTargets(this, visible));
         toast(getString(R.string.toast_selected_visible, visible.size()));
     }
 
     private void confirmClearSelected() {
-        if (selectedPackages.isEmpty()) {
-            return;
-        }
+        if (selectedPackages.isEmpty()) return;
         new MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.dialog_clear_title)
                 .setMessage(getString(R.string.dialog_clear_message, selectedPackages.size()))
@@ -303,30 +415,11 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void clearAllSelected() {
-        selectedPackages.clear();
-        selectedLabels.clear();
-        updateSelectedSummaryUi();
-        adapter.setSelectedPackages(selectedPackages, false);
-        adapter.notifyDataSetChanged();
-        if (MonitorService.isActive() || RuleStore.load(this).enabled) {
-            stopMonitoring();
-        } else {
-            refreshMonitoringStatus();
-        }
+        RuleConfig config = RuleStore.clearTargetsAndDisableMonitoring(this);
+        applyTargets(config);
+        refreshMonitoringStatus();
+        pendingStartAfterPermission = false;
         toast(getString(R.string.toast_cleared_all));
-    }
-
-    /** 若监控已处于运行中，用户修改参数后实时保存并通知服务重新加载。 */
-    private void syncRunningConfigIfActive() {
-        if (loadingConfig || !MonitorService.isActive()) {
-            return;
-        }
-        if (selectedPackages.isEmpty() || startMinute == endMinute || delayMinutes < 1) {
-            return;
-        }
-        saveConfig(true, false);
-        Intent intent = new Intent(this, MonitorService.class).setAction(MonitorService.ACTION_RELOAD);
-        ContextCompat.startForegroundService(this, intent);
     }
 
     private void updateSelectedSummaryUi() {
@@ -377,7 +470,8 @@ public final class MainActivity extends AppCompatActivity {
                 endMinute = total;
                 endTimeButton.setText(getString(R.string.label_end_time_btn, formatMinute(total)));
             }
-            syncRunningConfigIfActive();
+            if (loadingConfig) return;
+            if (start) RuleStore.setStartMinute(this, total); else RuleStore.setEndMinute(this, total);
         }, hour, min, true).show();
     }
 
@@ -394,33 +488,27 @@ public final class MainActivity extends AppCompatActivity {
             return;
         }
 
-        saveConfig(true, true);
-        boolean bound = ShizukuRemoteStopper.ensureBound(this);
-        Intent intent = new Intent(this, MonitorService.class).setAction(MonitorService.ACTION_START);
-        ContextCompat.startForegroundService(this, intent);
-        applyMonitoringStatusUi(true, bound ? R.string.status_monitor_started : R.string.status_monitor_connecting);
+        RuleConfig config = RuleStore.setMonitoringEnabled(this, true);
+        adapter.setSelectedPackages(config.packageNames, true);
+        ensureServiceForConfig(config, MonitorService.ACTION_START);
+        refreshMonitoringStatus();
         pendingStartAfterPermission = false;
     }
 
     private void stopMonitoring() {
-        saveConfig(false, false);
-        ShizukuRemoteStopper.release(true);
-        Intent intent = new Intent(this, MonitorService.class).setAction(MonitorService.ACTION_STOP);
-        ContextCompat.startForegroundService(this, intent);
+        RuleConfig config = RuleStore.setMonitoringEnabled(this, false);
+        ensureServiceForConfig(config, MonitorService.ACTION_STOP);
         applyMonitoringStatusUi(false, R.string.status_monitor_stopped);
         pendingStartAfterPermission = false;
     }
 
-    private void saveConfig(boolean enabled, boolean resortList) {
-        ArrayList<String> packages = new ArrayList<>(selectedPackages);
-        ArrayList<String> labels = new ArrayList<>();
-        for (String packageName : packages) {
-            String label = selectedLabels.get(packageName);
-            labels.add(label == null ? "" : label);
+    private void ensureServiceForConfig(RuleConfig config, String action) {
+        if (!MonitorService.isServiceActive() && config.shouldRunService()
+                || MonitorService.isServiceActive() && (MonitorService.ACTION_START.equals(action)
+                || MonitorService.ACTION_RECONCILE.equals(action))) {
+            ContextCompat.startForegroundService(this, new Intent(this, MonitorService.class).setAction(action));
         }
-        RuleConfig config = new RuleConfig(enabled, packages, labels, startMinute, endMinute, delayMinutes, cancelOnUnlock);
-        RuleStore.save(this, config);
-        adapter.setSelectedPackages(selectedPackages, resortList);
+        // A live service observes all other incremental changes, including STOP.
     }
 
     private boolean validateConfig() {
@@ -565,9 +653,9 @@ public final class MainActivity extends AppCompatActivity {
                 ? View.VISIBLE : View.GONE);
     }
 
-    /** 监控状态的唯一来源：服务存活标志 + 持久化配置。 */
+    /** Only the actual force-stop state may display the running badge. */
     private void refreshMonitoringStatus() {
-        if (MonitorService.isActive()) {
+        if (MonitorService.isMonitoringActive()) {
             applyMonitoringStatusUi(true, R.string.status_monitor_running);
             return;
         }
@@ -610,29 +698,18 @@ public final class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** 配置为启用但服务未存活（进程被杀且 sticky 未恢复）时，在前台自动拉起。返回是否应显示运行中。 */
-    private boolean autoResumeMonitoring() {
-        if (MonitorService.isActive()) {
-            return true;
-        }
-        RuleConfig cfg = RuleStore.load(this);
-        if (!cfg.enabled || !cfg.hasTarget()) {
-            return false;
-        }
-        Intent intent = new Intent(this, MonitorService.class).setAction(MonitorService.ACTION_RELOAD);
-        ContextCompat.startForegroundService(this, intent);
-        return true;
-    }
-
     @Override
     protected void onResume() {
         super.onResume();
         updatePermissionUi();
-        if (autoResumeMonitoring()) {
-            applyMonitoringStatusUi(true, R.string.status_monitor_running);
-        } else {
-            refreshMonitoringStatus();
+        RuleConfig config = RuleStore.load(this);
+        if (config.shouldRunService()) {
+            if (config.autoAddNewApps || !MonitorService.isServiceActive()) {
+                ensureServiceForConfig(config, config.autoAddNewApps
+                        ? MonitorService.ACTION_RECONCILE : MonitorService.ACTION_RELOAD);
+            }
         }
+        refreshMonitoringStatus();
     }
 
     private boolean isNotificationPermissionGranted() {

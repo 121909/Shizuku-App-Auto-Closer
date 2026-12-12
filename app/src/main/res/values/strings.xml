@@ -56,11 +56,15 @@
     <string name="action_select_visible">全选当前</string>
     <string name="action_clear_selected">清空已选</string>
     <string name="dialog_clear_title">清空已选应用</string>
-    <string name="dialog_clear_message">确定取消勾选全部 %1$d 个应用吗？（若正在监控将同时停止监控）</string>
+    <string name="dialog_clear_message">确定取消勾选全部 %1$d 个应用吗？若正在监控将同时停止监控，自动添加功能仍由开关控制。</string>
     <string name="dialog_confirm">确定</string>
     <string name="dialog_cancel">取消</string>
     <string name="hint_search_apps">搜索应用名称或包名</string>
     <string name="label_unlock_cancel">解锁取消</string>
+    <string name="label_auto_add_new_apps">新安装应用自动加入监控</string>
+    <string name="summary_auto_add_new_apps">仅添加新安装的非系统可启动应用；停止监控后仍自动添加。开启时不勾选已有应用，关闭不会移除已添加应用。</string>
+    <string name="auto_add_notification_title">LockGuard 正在自动添加应用</string>
+    <string name="auto_add_notification_status">强停监控已停止，正在将新安装应用加入名单</string>
     <string name="hint_delay">10</string>
     <string name="value_delay_default">10</string>
     <string name="value_time_default_start">23:00</string>

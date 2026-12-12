@@ -45,8 +45,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build Debug & Release APKs
-        run: ./gradlew :app:assembleDebug :app:assembleRelease --no-daemon
+      - name: Test and build Debug & Release APKs
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
 
       - name: Clean Signing Files
         if: always()
@@ -73,8 +73,13 @@ jobs:
           cat <<EOF > release_notes.md
           ## 本次更新 (${GITHUB_REF_NAME})
 
-          - **修复时间选择按钮文字换行截断问题**：优化「开始 / 结束」时段按钮与操作按钮内边距及高度自适应（\`wrap_content\` + \`minHeight\` + 单行限制），解决小屏或大字体下 \`开始 23:00\` / \`结束 07:00\` 上下显示不全的问题
-          - **包含 v1.3 全部 Material 3 卡片化界面与固定签名特性**：下滑自动折叠顶部面板、吸顶搜索框、\`仅看已选\` / \`系统应用\` / \`全选当前\` / \`清空已选\` 快捷筛选条，以及固定 Release 签名（证书 SHA-256: \`2A:13:7B:CB:47:ED:D2:0C:9C:05:E1:19:FD:0B:B9:09:22:98:16:CD:99:24:24:14:DA:91:1D:BD:4A:85:EE:5D\`）
+          - **新安装应用自动加入监控**：开启后，新安装的合格应用自动加入监控名单，仍遵守时间窗、锁屏延迟与解锁取消规则，不会立即强停
+          - **默认关闭、独立启停**：自动添加开关独立于强停监控；停止监控、名单为空或 Shizuku 未授权时仍可自动添加，开启时不勾选已有应用，关闭不会移除已添加应用
+          - **动态广播监听与安装身份账本补扫**：实时监听应用安装，并在服务恢复、开机及回到前台时补扫遗漏安装；关闭期间安装的应用不会在重开时补加，手动取消选择后同一次安装不会重复加入
+          - **自动过滤不适用应用**：跳过覆盖更新、系统应用、无启用桌面启动入口的应用与 LockGuard 自身；卸载重装可视为新安装
+          - **原子增量存储与 UI 热更新**：自动添加与手动勾选增量合并，配置及名单实时同步，新增目标不重置已有倒计时，也不会触发同次锁屏重复强停
+          - **新增 39 项单元测试并在 CI 中自动执行**：覆盖安装识别、规则存储、服务生命周期与界面交互，构建 Debug / Release APK 前先运行 Robolectric + JUnit 测试
+          - **继续使用固定 Release 签名**：支持覆盖升级，证书 SHA-256: \`2A:13:7B:CB:47:ED:D2:0C:9C:05:E1:19:FD:0B:B9:09:22:98:16:CD:99:24:24:14:DA:91:1D:BD:4A:85:EE:5D\`
 
           ## 校验
 
@@ -83,5 +88,5 @@ jobs:
           EOF
 
           gh release create "${GITHUB_REF_NAME}" "$RELEASE_APK" "$DEBUG_APK" \
-            --title "${GITHUB_REF_NAME} — 修复时间按钮文字截断与显示优化" \
+            --title "${GITHUB_REF_NAME} — 新安装应用自动加入监控" \
             --notes-file release_notes.md
